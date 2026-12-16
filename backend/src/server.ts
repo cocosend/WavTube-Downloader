@@ -202,7 +202,7 @@ function runCommand(
         if (code === 0) {
           resolve({ stdout, stderr });
         } else {
-          reject(new Error(`${command} exited with code ${code}: ${stderr.trim().slice(0, 400)}`));
+          reject(new Error(`${command} exited with code ${code}: ${stderr.trim().slice(0, 600)}`));
         }
       }
     });
@@ -225,6 +225,15 @@ app.use(express.json({ limit: '16kb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.status(200).json({ status: 'ok' });
+});
+
+app.get('/api/debug-env', (_req: Request, res: Response) => {
+  const raw = process.env.YTDLP_COOKIES ?? '';
+  res.status(200).json({
+    hasCookies: raw.trim().length > 0,
+    cookiesLength: raw.trim().length,
+    startsWithNetscapeHeader: raw.trim().startsWith('# Netscape HTTP Cookie File'),
+  });
 });
 
 app.post('/api/download', async (req: Request, res: Response) => {
@@ -283,8 +292,7 @@ app.post('/api/download', async (req: Request, res: Response) => {
     const cookiesPath = await writeCookiesFileIfConfigured(resolvedTempDir);
 
     const cookieArgs = cookiesPath ? ['--cookies', cookiesPath] : [];
-    const baseArgs = [
-      ...cookieArgs,
+    const commonTailArgs = [
       '--no-playlist',
       '--no-warnings',
       '--no-progress',
@@ -296,39 +304,70 @@ app.post('/api/download', async (req: Request, res: Response) => {
       'after_move:filepath',
       '--print',
       'title',
+      '--',
+      validatedUrl.canonicalUrl,
     ];
 
-    let ytDlpResult: { stdout: string; stderr: string };
-    try {
-      ytDlpResult = await runCommand(
-        'yt-dlp',
-        [...baseArgs, '--', validatedUrl.canonicalUrl],
-        {
-          cwd: resolvedTempDir,
-          onChild: (child) => {
-            activeChild = child;
-          },
-          isAborted: () => aborted,
-        }
-      );
-    } catch {
-      ytDlpResult = await runCommand(
-        'yt-dlp',
-        [
-          ...baseArgs,
+    const attempts: Array<{ label: string; args: string[] }> = [
+      ...(cookiesPath
+        ? [
+            {
+              label: 'cookies+default',
+              args: [...cookieArgs, ...commonTailArgs],
+            },
+            {
+              label: 'cookies+web',
+              args: [
+                ...cookieArgs,
+                '--extractor-args',
+                'youtube:player_client=web',
+                ...commonTailArgs,
+              ],
+            },
+          ]
+        : []),
+      {
+        label: 'no-cookies+android,ios',
+        args: [
           '--extractor-args',
-          'youtube:player_client=android,web',
-          '--',
-          validatedUrl.canonicalUrl,
+          'youtube:player_client=android,ios',
+          ...commonTailArgs,
         ],
-        {
+      },
+      {
+        label: 'no-cookies+tv_embedded',
+        args: [
+          '--extractor-args',
+          'youtube:player_client=tv_embedded',
+          ...commonTailArgs,
+        ],
+      },
+    ];
+
+    let ytDlpResult: { stdout: string; stderr: string } | null = null;
+    let lastAttemptError: unknown = null;
+
+    for (const attempt of attempts) {
+      try {
+        ytDlpResult = await runCommand('yt-dlp', attempt.args, {
           cwd: resolvedTempDir,
           onChild: (child) => {
             activeChild = child;
           },
           isAborted: () => aborted,
-        }
-      );
+        });
+        break;
+      } catch (attemptErr) {
+        lastAttemptError = attemptErr;
+        const errMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+        console.warn(`[yt-dlp attempt "${attempt.label}" failed]:`, errMsg);
+      }
+    }
+
+    if (!ytDlpResult) {
+      throw lastAttemptError instanceof Error
+        ? lastAttemptError
+        : new Error('Все попытки yt-dlp завершились ошибкой');
     }
 
     const outputLines = ytDlpResult.stdout
