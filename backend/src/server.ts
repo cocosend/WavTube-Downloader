@@ -209,6 +209,27 @@ function runCommand(
   });
 }
 
+function selfUpdateYtDlpInBackground(): void {
+  const child = spawn('yt-dlp', ['-U'], {
+    shell: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let out = '';
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (out.length < 4096) out += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (out.length < 4096) out += chunk.toString('utf8');
+  });
+  child.on('error', () => {});
+  child.on('close', (code) => {
+    if (code === 0 && out.trim()) {
+      console.log('[yt-dlp -U]:', out.trim().split('\n').slice(-2).join(' | '));
+    }
+  });
+}
+
 const app = express();
 
 const corsOrigin = process.env.CORS_ORIGIN?.trim() || '*';
@@ -217,7 +238,7 @@ app.use(
     origin: corsOrigin,
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Accept'],
-    exposedHeaders: ['Content-Disposition', 'Content-Length'],
+    exposedHeaders: ['Content-Disposition', 'Content-Length', 'X-Track-Title'],
   })
 );
 
@@ -270,9 +291,7 @@ app.post('/api/download', async (req: Request, res: Response) => {
     tempDir = null;
     try {
       await fsp.rm(dirToDelete, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors on already-removed directory
-    }
+    } catch {}
   };
 
   res.on('close', () => {
@@ -299,6 +318,8 @@ app.post('/api/download', async (req: Request, res: Response) => {
       '--no-playlist',
       '--no-warnings',
       '--no-progress',
+      '--remote-components',
+      'ejs:github',
       '-f',
       'bestaudio/best*',
       '-o',
@@ -312,40 +333,12 @@ app.post('/api/download', async (req: Request, res: Response) => {
     ];
 
     const attempts: Array<{ label: string; args: string[] }> = [
-      ...(cookiesPath
-        ? [
-            {
-              label: 'cookies+default',
-              args: [...proxyArgs, ...cookieArgs, ...commonTailArgs],
-            },
-            {
-              label: 'cookies+android,ios',
-              args: [
-                ...proxyArgs,
-                ...cookieArgs,
-                '--extractor-args',
-                'youtube:player_client=android,ios',
-                ...commonTailArgs,
-              ],
-            },
-            {
-              label: 'cookies+tv_embedded',
-              args: [
-                ...proxyArgs,
-                ...cookieArgs,
-                '--extractor-args',
-                'youtube:player_client=tv_embedded',
-                ...commonTailArgs,
-              ],
-            },
-          ]
-        : []),
       {
-        label: 'no-cookies+android,ios',
+        label: 'no-cookies+android,ios,mweb',
         args: [
           ...proxyArgs,
           '--extractor-args',
-          'youtube:player_client=android,ios',
+          'youtube:player_client=android,ios,mweb',
           ...commonTailArgs,
         ],
       },
@@ -358,6 +351,24 @@ app.post('/api/download', async (req: Request, res: Response) => {
           ...commonTailArgs,
         ],
       },
+      ...(cookiesPath
+        ? [
+            {
+              label: 'cookies+web_embedded',
+              args: [
+                ...proxyArgs,
+                ...cookieArgs,
+                '--extractor-args',
+                'youtube:player_client=web_embedded',
+                ...commonTailArgs,
+              ],
+            },
+            {
+              label: 'cookies+default',
+              args: [...proxyArgs, ...cookieArgs, ...commonTailArgs],
+            },
+          ]
+        : []),
     ];
 
     let ytDlpResult: { stdout: string; stderr: string } | null = null;
@@ -458,6 +469,7 @@ app.post('/api/download', async (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'audio/wav');
     res.setHeader('Content-Length', String(stat.size));
     res.setHeader('Content-Disposition', buildContentDisposition(trackTitle, validatedUrl.videoId));
+    res.setHeader('X-Track-Title', encodeURIComponent(trackTitle));
     res.setHeader('Cache-Control', 'no-store');
 
     const readStream = fs.createReadStream(outputWavPath);
@@ -487,12 +499,21 @@ app.post('/api/download', async (req: Request, res: Response) => {
       err instanceof Error ? err.message : 'Внутренняя ошибка при обработке аудио';
     console.error('[POST /api/download] failed:', message);
 
+    const isBotBlock = /confirm you’re not a bot|confirm you're not a bot/i.test(message);
+    const isPlayerErr = /No player URL available|Failed to extract any player response/i.test(message);
+
     res.status(500).json({
-      error: 'Не удалось скачать или сконвертировать трек в WAV',
+      error: isBotBlock
+        ? 'YouTube заблокировал IP сервера (требуется прокси или другой сервер)'
+        : isPlayerErr
+          ? 'YouTube изменил плеер — дождитесь обновления yt-dlp или смените сервер'
+          : 'Не удалось скачать или сконвертировать трек в WAV',
+      detail: message.slice(0, 280),
     });
   }
 });
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`WavePull backend listening on http://0.0.0.0:${PORT}`);
+  selfUpdateYtDlpInBackground();
 });
