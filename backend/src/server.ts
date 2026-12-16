@@ -129,6 +129,16 @@ function buildContentDisposition(rawTitle: string, videoId: string): string {
   return `attachment; filename="${asciiFileName}"; filename*=UTF-8''${encodeRFC5987(utf8FileName)}`;
 }
 
+async function writeCookiesFileIfConfigured(tempDir: string): Promise<string | null> {
+  const rawCookies = process.env.YTDLP_COOKIES?.trim();
+  if (!rawCookies) return null;
+
+  const normalized = rawCookies.replace(/\\n/g, '\n');
+  const cookiesPath = path.join(tempDir, 'cookies.txt');
+  await fsp.writeFile(cookiesPath, `${normalized.trim()}\n`, 'utf8');
+  return cookiesPath;
+}
+
 function runCommand(
   command: string,
   args: string[],
@@ -270,33 +280,56 @@ app.post('/api/download', async (req: Request, res: Response) => {
     const resolvedTempDir = path.resolve(tempDir);
     const sourceTemplate = path.join(resolvedTempDir, 'source.%(ext)s');
     const outputWavPath = path.join(resolvedTempDir, 'output.wav');
+    const cookiesPath = await writeCookiesFileIfConfigured(resolvedTempDir);
 
-    // Step 1: Download best audio stream and capture title + downloaded path
-    const ytDlpResult = await runCommand(
-      'yt-dlp',
-      [
-        '--no-playlist',
-        '--no-warnings',
-        '--no-progress',
-        '-f',
-        'bestaudio/best',
-        '-o',
-        sourceTemplate,
-        '--print',
-        'after_move:filepath',
-        '--print',
-        'title',
-        '--',
-        validatedUrl.canonicalUrl,
-      ],
-      {
-        cwd: resolvedTempDir,
-        onChild: (child) => {
-          activeChild = child;
-        },
-        isAborted: () => aborted,
-      }
-    );
+    const cookieArgs = cookiesPath ? ['--cookies', cookiesPath] : [];
+    const baseArgs = [
+      ...cookieArgs,
+      '--no-playlist',
+      '--no-warnings',
+      '--no-progress',
+      '-f',
+      'bestaudio/best',
+      '-o',
+      sourceTemplate,
+      '--print',
+      'after_move:filepath',
+      '--print',
+      'title',
+    ];
+
+    let ytDlpResult: { stdout: string; stderr: string };
+    try {
+      ytDlpResult = await runCommand(
+        'yt-dlp',
+        [...baseArgs, '--', validatedUrl.canonicalUrl],
+        {
+          cwd: resolvedTempDir,
+          onChild: (child) => {
+            activeChild = child;
+          },
+          isAborted: () => aborted,
+        }
+      );
+    } catch {
+      ytDlpResult = await runCommand(
+        'yt-dlp',
+        [
+          ...baseArgs,
+          '--extractor-args',
+          'youtube:player_client=android,web',
+          '--',
+          validatedUrl.canonicalUrl,
+        ],
+        {
+          cwd: resolvedTempDir,
+          onChild: (child) => {
+            activeChild = child;
+          },
+          isAborted: () => aborted,
+        }
+      );
+    }
 
     const outputLines = ytDlpResult.stdout
       .split(/\r?\n/)
@@ -329,7 +362,6 @@ app.post('/api/download', async (req: Request, res: Response) => {
       throw new Error('Не удалось найти загруженный аудиофайл');
     }
 
-    // Step 2: Convert to PCM WAV with requested bit depth and sample rate
     const pcmCodec = bitDepth === 24 ? 'pcm_s24le' : 'pcm_s16le';
     await runCommand(
       'ffmpeg',
