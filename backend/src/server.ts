@@ -233,6 +233,7 @@ app.get('/api/debug-env', (_req: Request, res: Response) => {
     hasCookies: raw.trim().length > 0,
     cookiesLength: raw.trim().length,
     startsWithNetscapeHeader: raw.trim().startsWith('# Netscape HTTP Cookie File'),
+    hasProxy: Boolean(process.env.YTDLP_PROXY?.trim()),
   });
 });
 
@@ -290,14 +291,16 @@ app.post('/api/download', async (req: Request, res: Response) => {
     const sourceTemplate = path.join(resolvedTempDir, 'source.%(ext)s');
     const outputWavPath = path.join(resolvedTempDir, 'output.wav');
     const cookiesPath = await writeCookiesFileIfConfigured(resolvedTempDir);
+    const proxyUrl = process.env.YTDLP_PROXY?.trim() || '';
 
+    const proxyArgs = proxyUrl ? ['--proxy', proxyUrl] : [];
     const cookieArgs = cookiesPath ? ['--cookies', cookiesPath] : [];
     const commonTailArgs = [
       '--no-playlist',
       '--no-warnings',
       '--no-progress',
       '-f',
-      'bestaudio/best',
+      'bestaudio/best*',
       '-o',
       sourceTemplate,
       '--print',
@@ -313,14 +316,25 @@ app.post('/api/download', async (req: Request, res: Response) => {
         ? [
             {
               label: 'cookies+default',
-              args: [...cookieArgs, ...commonTailArgs],
+              args: [...proxyArgs, ...cookieArgs, ...commonTailArgs],
             },
             {
-              label: 'cookies+web',
+              label: 'cookies+android,ios',
               args: [
+                ...proxyArgs,
                 ...cookieArgs,
                 '--extractor-args',
-                'youtube:player_client=web',
+                'youtube:player_client=android,ios',
+                ...commonTailArgs,
+              ],
+            },
+            {
+              label: 'cookies+tv_embedded',
+              args: [
+                ...proxyArgs,
+                ...cookieArgs,
+                '--extractor-args',
+                'youtube:player_client=tv_embedded',
                 ...commonTailArgs,
               ],
             },
@@ -329,6 +343,7 @@ app.post('/api/download', async (req: Request, res: Response) => {
       {
         label: 'no-cookies+android,ios',
         args: [
+          ...proxyArgs,
           '--extractor-args',
           'youtube:player_client=android,ios',
           ...commonTailArgs,
@@ -337,6 +352,7 @@ app.post('/api/download', async (req: Request, res: Response) => {
       {
         label: 'no-cookies+tv_embedded',
         args: [
+          ...proxyArgs,
           '--extractor-args',
           'youtube:player_client=tv_embedded',
           ...commonTailArgs,
