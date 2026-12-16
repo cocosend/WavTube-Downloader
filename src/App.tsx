@@ -1,682 +1,384 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  ClipboardPaste,
-  Copy,
-  Download,
-  Loader2,
-  Server,
-  X,
-} from 'lucide-react';
-import { Header } from './components/Header';
-import { IOSInstallModal } from './components/IOSInstallModal';
-import { OfflineBanner } from './components/OfflineBanner';
-import { QualitySelector } from './components/QualitySelector';
-import { QueueHistoryList } from './components/QueueHistoryList';
-import { SettingsModal } from './components/SettingsModal';
-import { TrackPreviewCard } from './components/TrackPreviewCard';
-import { usePWAInstall } from './hooks/usePWAInstall';
-import {
-  WAV_QUALITY_PRESETS,
-  type DownloadHistoryItem,
-  type TrackMetadata,
-  type WavQualityPreset,
-} from './types/audio';
-import { copyTextToClipboard, readClipboardText } from './utils/clipboard';
-import {
-  buildYtDlpCommand,
-  parseContentDispositionFilename,
-} from './utils/download';
-import {
-  loadBackendApiUrl,
-  loadDownloadHistory,
-  loadQualityPresetId,
-  saveBackendApiUrl,
-  saveDownloadHistory,
-  saveQualityPresetId,
-} from './utils/storage';
-import {
-  getFallbackThumbnailUrl,
-  isValidHttpsImageUrl,
-  parseAndCleanYouTubeUrl,
-} from './utils/youtube';
+import React, { useEffect, useState } from 'react';
 
-interface NoEmbedResponse {
-  title?: string;
-  author_name?: string;
-  thumbnail_url?: string;
-  provider_name?: string;
-  error?: string;
+const DEFAULT_API_URL = 'https://wavyoutube-downloader.onrender.com';
+const API_STORAGE_KEY = 'wavepull_api_url';
+const HISTORY_STORAGE_KEY = 'wavepull_history_v1';
+
+type BitDepth = 16 | 24;
+type SampleRate = 44100 | 48000;
+
+interface HistoryEntry {
+  id: string;
+  title: string;
+  url: string;
+  bitDepth: BitDepth;
+  sampleRate: SampleRate;
+  ok: boolean;
+  time: string;
 }
 
-function createId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+function cleanYouTubeUrl(raw: string): { cleaned: string; removedSi: boolean } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { cleaned: '', removedSi: false };
+  try {
+    const parsed = new URL(trimmed);
+    const removedSi = parsed.searchParams.has('si');
+    if (removedSi) {
+      parsed.searchParams.delete('si');
+    }
+    return { cleaned: parsed.toString(), removedSi };
+  } catch {
+    return { cleaned: trimmed, removedSi: false };
   }
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = objectUrl;
-  anchor.download = fileName;
-  anchor.rel = 'noopener';
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-
-  // Delay URL revocation so iOS Safari finishes initiating the file save
-  window.setTimeout(() => {
-    URL.revokeObjectURL(objectUrl);
-  }, 60_000);
+function sanitizeFileName(raw: string): string {
+  const cleaned = raw
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
+  return cleaned || 'track';
 }
 
 export default function App() {
-  const [rawUrl, setRawUrl] = useState('');
-  const [cleanedNotice, setCleanedNotice] = useState<string | null>(null);
-  const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
-
-  const [qualityId, setQualityId] = useState<WavQualityPreset['id']>(() =>
-    loadQualityPresetId()
-  );
-  const [apiUrl, setApiUrl] = useState<string>(() => loadBackendApiUrl());
-  const [history, setHistory] = useState<DownloadHistoryItem[]>(() =>
-    loadDownloadHistory()
-  );
-
-  const [metadata, setMetadata] = useState<TrackMetadata | null>(null);
-  const [isLoadingMetadata, setIsLoadingMetadata] = useState(false);
-  const [metadataError, setMetadataError] = useState<string | null>(null);
-
-  const [copiedCommand, setCopiedCommand] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isIOSGuideOpen, setIsIOSGuideOpen] = useState(false);
-
-  const inputRef = useRef<HTMLInputElement>(null);
-  const activeControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const copyFeedbackTimerRef = useRef<number | null>(null);
-
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-
-  const parsedUrl = useMemo(() => parseAndCleanYouTubeUrl(rawUrl), [rawUrl]);
-  const selectedPreset = useMemo(
-    () =>
-      WAV_QUALITY_PRESETS.find((preset) => preset.id === qualityId) ??
-      WAV_QUALITY_PRESETS[0],
-    [qualityId]
-  );
-
-  const ytDlpCommand = useMemo(
-    () => (parsedUrl ? buildYtDlpCommand(parsedUrl.cleanUrl) : ''),
-    [parsedUrl]
-  );
-
-  const isInvalidNonEmpty = rawUrl.trim().length > 0 && parsedUrl === null;
-  const hasBackendConfigured = apiUrl.length > 0;
-  const isCurrentlyDownloadingCurrentUrl = Boolean(
-    parsedUrl &&
-      history.some(
-        (item) => item.status === 'downloading' && item.videoId === parsedUrl.videoId
-      )
-  );
-
-  useEffect(() => {
-    saveDownloadHistory(history);
-  }, [history]);
-
-  useEffect(() => {
-    saveQualityPresetId(qualityId);
-  }, [qualityId]);
-
-  useEffect(() => {
-    return () => {
-      for (const controller of activeControllersRef.current.values()) {
-        controller.abort();
-      }
-      if (copyFeedbackTimerRef.current !== null) {
-        window.clearTimeout(copyFeedbackTimerRef.current);
-      }
-    };
-  }, []);
-
-  // Fetch live metadata from noembed.com whenever a valid video ID is present
-  useEffect(() => {
-    if (!parsedUrl) {
-      setMetadata(null);
-      setIsLoadingMetadata(false);
-      setMetadataError(null);
-      return;
+  const [apiUrl, setApiUrl] = useState<string>(() => {
+    try {
+      return (localStorage.getItem(API_STORAGE_KEY) || DEFAULT_API_URL)
+        .trim()
+        .replace(/\/+$/, '');
+    } catch {
+      return DEFAULT_API_URL;
     }
+  });
 
-    const controller = new AbortController();
-    setIsLoadingMetadata(true);
-    setMetadataError(null);
+  const [urlInput, setUrlInput] = useState('');
+  const [siRemoved, setSiRemoved] = useState(false);
+  const [bitDepth, setBitDepth] = useState<BitDepth>(16);
+  const [sampleRate, setSampleRate] = useState<SampleRate>(44100);
+  const [loading, setLoading] = useState(false);
+  const [statusText, setStatusText] = useState('');
+  const [statusType, setStatusType] = useState<'idle' | 'ok' | 'err'>('idle');
+  const [serverOnline, setServerOnline] = useState<'checking' | 'online' | 'offline'>('checking');
 
-    const timerId = window.setTimeout(async () => {
-      try {
-        const endpoint = `https://noembed.com/embed?url=${encodeURIComponent(
-          parsedUrl.canonicalWatchUrl
-        )}`;
-        const response = await fetch(endpoint, {
-          method: 'GET',
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        });
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-
-        const data = (await response.json()) as NoEmbedResponse;
-        if (data.error || !data.title) {
-          setMetadata(null);
-          setMetadataError('Превью недоступно, ссылку можно использовать напрямую');
-          return;
-        }
-
-        const safeThumb = isValidHttpsImageUrl(data.thumbnail_url)
-          ? data.thumbnail_url
-          : getFallbackThumbnailUrl(parsedUrl.videoId);
-
-        setMetadata({
-          title: data.title,
-          authorName: data.author_name || '',
-          thumbnailUrl: safeThumb,
-          providerName: data.provider_name || 'YouTube',
-        });
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
-        }
-        setMetadata(null);
-        setMetadataError('Не удалось загрузить превью — скачивание всё равно доступно');
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsLoadingMetadata(false);
-        }
-      }
-    }, 180);
-
-    return () => {
-      window.clearTimeout(timerId);
-      controller.abort();
-    };
-  }, [parsedUrl?.videoId, parsedUrl?.canonicalWatchUrl]);
-
-  const applyInputText = useCallback((incoming: string) => {
-    setClipboardNotice(null);
-    const parsed = parseAndCleanYouTubeUrl(incoming);
-
-    if (parsed && parsed.strippedTracking) {
-      setRawUrl(parsed.cleanUrl);
-      const shownParams = parsed.removedParams.slice(0, 3).join(', ');
-      setCleanedNotice(
-        shownParams
-          ? `Ссылка очищена (убраны параметры: ${shownParams})`
-          : 'Ссылка автоматически очищена'
-      );
-      return;
+  const [history, setHistory] = useState<HistoryEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+      return raw ? (JSON.parse(raw) as HistoryEntry[]) : [];
+    } catch {
+      return [];
     }
+  });
 
-    setRawUrl(incoming);
-    if (!incoming.trim()) {
-      setCleanedNotice(null);
-    }
-  }, []);
-
-  const handlePasteClick = async () => {
-    const result = await readClipboardText();
-    if (result.ok) {
-      applyInputText(result.text);
-      return;
-    }
-
-    inputRef.current?.focus();
-    inputRef.current?.select();
-
-    if (result.reason === 'empty') {
-      setClipboardNotice('Буфер обмена пуст');
-    } else {
-      setClipboardNotice('Нажмите в поле ввода и выберите «Вставить»');
+  const pingServer = async (targetBase: string) => {
+    setServerOnline('checking');
+    try {
+      const res = await fetch(`${targetBase}/api/health`, { cache: 'no-store' });
+      setServerOnline(res.ok ? 'online' : 'offline');
+    } catch {
+      setServerOnline('offline');
     }
   };
 
-  const handleSaveApiUrl = (nextUrl: string) => {
-    const saved = saveBackendApiUrl(nextUrl);
-    setApiUrl(saved);
+  useEffect(() => {
+    void pingServer(apiUrl);
+  }, [apiUrl]);
+
+  const handleUrlChange = (value: string) => {
+    const { cleaned, removedSi } = cleanYouTubeUrl(value);
+    setUrlInput(cleaned);
+    setSiRemoved(removedSi);
   };
 
-  const executeDownload = useCallback(
-    async (params: {
-      url: string;
-      videoId: string;
-      source: 'youtube' | 'youtube-music';
-      title: string;
-      authorName: string;
-      thumbnailUrl: string;
-      preset: WavQualityPreset;
-    }) => {
-      if (!apiUrl) {
-        setIsSettingsOpen(true);
-        return;
-      }
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      handleUrlChange(text);
+    } catch {
+      setStatusType('err');
+      setStatusText('Вставь ссылку долгим нажатием в поле ввода');
+    }
+  };
 
-      const itemId = createId();
-      const controller = new AbortController();
-      activeControllersRef.current.set(itemId, controller);
+  const handleSaveApi = () => {
+    const normalized = (apiUrl.trim() || DEFAULT_API_URL).replace(/\/+$/, '');
+    setApiUrl(normalized);
+    try {
+      localStorage.setItem(API_STORAGE_KEY, normalized);
+    } catch {
+      // ignore storage errors
+    }
+    void pingServer(normalized);
+    setStatusType('ok');
+    setStatusText(`Сервер сохранён: ${normalized}`);
+  };
 
-      const initialItem: DownloadHistoryItem = {
-        id: itemId,
-        videoId: params.videoId,
-        url: params.url,
-        title: params.title,
-        authorName: params.authorName,
-        thumbnailUrl: params.thumbnailUrl,
-        source: params.source,
-        bitDepth: params.preset.bitDepth,
-        sampleRate: params.preset.sampleRate,
-        status: 'downloading',
-        createdAt: Date.now(),
-      };
-
-      setHistory((prev) => [initialItem, ...prev]);
-
+  const pushHistory = (entry: HistoryEntry) => {
+    setHistory((prev) => {
+      const next = [entry, ...prev].slice(0, 15);
       try {
-        const response = await fetch(`${apiUrl}/api/download`, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'audio/wav, application/json',
-          },
-          body: JSON.stringify({
-            url: params.url,
-            bitDepth: params.preset.bitDepth,
-            sampleRate: params.preset.sampleRate,
-          }),
-        });
-
-        if (!response.ok) {
-          let message = `Ошибка сервера (HTTP ${response.status})`;
-          const contentType = response.headers.get('content-type') ?? '';
-          if (contentType.includes('application/json')) {
-            const errorJson = (await response.json().catch(() => null)) as {
-              error?: string;
-            } | null;
-            if (errorJson?.error) {
-              message = errorJson.error;
-            }
-          }
-          throw new Error(message);
-        }
-
-        const disposition = response.headers.get('content-disposition');
-        const fileName = parseContentDispositionFilename(disposition, params.title);
-        const arrayBuffer = await response.arrayBuffer();
-        const wavBlob = new Blob([arrayBuffer], { type: 'audio/wav' });
-
-        if (wavBlob.size === 0) {
-          throw new Error('Сервер вернул пустой файл');
-        }
-
-        triggerBlobDownload(wavBlob, fileName);
-
-        setHistory((prev) =>
-          prev.map((item) =>
-            item.id === itemId
-              ? {
-                  ...item,
-                  status: 'completed',
-                  fileName,
-                  fileSizeBytes: wavBlob.size,
-                }
-              : item
-          )
-        );
-      } catch (err) {
-        const isAbort = err instanceof DOMException && err.name === 'AbortError';
-        const errorMessage = isAbort
-          ? 'Загрузка отменена'
-          : err instanceof Error && err.message
-            ? err.message
-            : 'Не удалось соединиться с сервером';
-
-        setHistory((prev) =>
-          prev.map((item) =>
-            item.id === itemId
-              ? {
-                  ...item,
-                  status: 'error',
-                  errorMessage,
-                }
-              : item
-          )
-        );
-      } finally {
-        activeControllersRef.current.delete(itemId);
+        localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
       }
-    },
-    [apiUrl]
-  );
-
-  const handleDownloadClick = () => {
-    if (!parsedUrl) return;
-    void executeDownload({
-      url: parsedUrl.cleanUrl,
-      videoId: parsedUrl.videoId,
-      source: parsedUrl.source,
-      title: metadata?.title || `YouTube Audio (${parsedUrl.videoId})`,
-      authorName: metadata?.authorName || '',
-      thumbnailUrl:
-        metadata?.thumbnailUrl || getFallbackThumbnailUrl(parsedUrl.videoId),
-      preset: selectedPreset,
+      return next;
     });
   };
 
-  const handleCopyCommandClick = async () => {
-    if (!parsedUrl || !ytDlpCommand) return;
-    const copied = await copyTextToClipboard(ytDlpCommand);
-    if (!copied) {
-      setClipboardNotice('Не удалось скопировать автоматически — выделите команду ниже');
+  const handleDownload = async () => {
+    const { cleaned } = cleanYouTubeUrl(urlInput);
+    if (!cleaned) {
+      setStatusType('err');
+      setStatusText('Вставь ссылку на YouTube или YouTube Music');
       return;
     }
 
-    setCopiedCommand(true);
-    if (copyFeedbackTimerRef.current !== null) {
-      window.clearTimeout(copyFeedbackTimerRef.current);
-    }
-    copyFeedbackTimerRef.current = window.setTimeout(() => {
-      setCopiedCommand(false);
-    }, 2200);
+    setLoading(true);
+    setStatusType('idle');
+    setStatusText('Скачиваю и конвертирую в WAV...');
 
-    const newItem: DownloadHistoryItem = {
-      id: createId(),
-      videoId: parsedUrl.videoId,
-      url: parsedUrl.cleanUrl,
-      title: metadata?.title || `YouTube Audio (${parsedUrl.videoId})`,
-      authorName: metadata?.authorName || '',
-      thumbnailUrl:
-        metadata?.thumbnailUrl || getFallbackThumbnailUrl(parsedUrl.videoId),
-      source: parsedUrl.source,
-      bitDepth: selectedPreset.bitDepth,
-      sampleRate: selectedPreset.sampleRate,
-      status: 'copied',
-      createdAt: Date.now(),
-    };
-
-    setHistory((prev) => [newItem, ...prev]);
-  };
-
-  const handleCancelDownload = (id: string) => {
-    const controller = activeControllersRef.current.get(id);
-    if (controller) {
-      controller.abort();
-    }
-  };
-
-  const handleRetryItem = (item: DownloadHistoryItem) => {
-    const preset =
-      WAV_QUALITY_PRESETS.find(
-        (p) => p.bitDepth === item.bitDepth && p.sampleRate === item.sampleRate
-      ) ?? selectedPreset;
-
-    void executeDownload({
-      url: item.url,
-      videoId: item.videoId,
-      source: item.source,
-      title: item.title,
-      authorName: item.authorName,
-      thumbnailUrl: item.thumbnailUrl,
-      preset,
+    const timeNow = new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
     });
+
+    try {
+      const res = await fetch(`${apiUrl}/api/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: cleaned,
+          bitDepth,
+          sampleRate,
+        }),
+      });
+
+      if (!res.ok) {
+        let message = `Ошибка сервера (${res.status})`;
+        try {
+          const data = (await res.json()) as { error?: string; detail?: string };
+          message = data.detail || data.error || message;
+        } catch {
+          // ignore non-json error response
+        }
+        throw new Error(message);
+      }
+
+      const blob = await res.blob();
+      const encodedTitle = res.headers.get('X-Track-Title');
+      const decodedTitle = encodedTitle ? decodeURIComponent(encodedTitle) : 'track';
+      const fileName = `${sanitizeFileName(decodedTitle)}.wav`;
+
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+
+      setStatusType('ok');
+      setStatusText(`Готово: ${fileName}`);
+      pushHistory({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: fileName,
+        url: cleaned,
+        bitDepth,
+        sampleRate,
+        ok: true,
+        time: timeNow,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось скачать трек';
+      setStatusType('err');
+      setStatusText(msg);
+      pushHistory({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: msg,
+        url: cleaned,
+        bitDepth,
+        sampleRate,
+        ok: false,
+        time: timeNow,
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleRemoveItem = (id: string) => {
-    setHistory((prev) => prev.filter((item) => item.id !== id));
-  };
-
-  const handleClearFinished = () => {
-    setHistory((prev) => prev.filter((item) => item.status === 'downloading'));
-  };
-
-  const handleSelectHistoryUrl = (url: string) => {
-    applyInputText(url);
-    inputRef.current?.focus();
+  const clearHistory = () => {
+    setHistory([]);
+    try {
+      localStorage.removeItem(HISTORY_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
   };
 
   return (
-    <div className="flex min-h-[100dvh] flex-col bg-[#09090b] text-white">
-      <Header
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        hasBackendConfigured={hasBackendConfigured}
-        canInstallPWA={isInstallable}
-        isIOS={isIOS}
-        isInstalled={isInstalled}
-        onInstallPWA={() => void install()}
-        onShowIOSGuide={() => setIsIOSGuideOpen(true)}
-      />
-
-      <OfflineBanner />
-
-      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 pt-5 pb-8 safe-bottom sm:px-6 sm:pt-8">
-        <div className="grid flex-1 grid-cols-1 gap-7 lg:grid-cols-12 lg:items-start lg:gap-8">
-          {/* Primary Downloader Column */}
-          <section
-            aria-label="Загрузка WAV"
-            className="space-y-5 lg:col-span-7"
+    <div className="min-h-screen bg-[#0b0d12] text-[#f3f5f8] px-4 py-5 font-sans">
+      <div className="max-w-lg mx-auto space-y-4">
+        <div className="flex items-center justify-between">
+          <h1 className="text-xl font-bold tracking-tight">WavePull</h1>
+          <span
+            className={`text-xs px-2.5 py-1 rounded-full border border-white/10 bg-[#141821] ${
+              serverOnline === 'online'
+                ? 'text-emerald-400'
+                : serverOnline === 'offline'
+                  ? 'text-rose-400'
+                  : 'text-slate-400'
+            }`}
           >
-            <div className="space-y-1">
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-white sm:text-2xl">
-                Аудио с YouTube в WAV
-              </h1>
-              <p className="text-sm text-[#a1a1aa]">
-                YouTube и YouTube Music — без сжатия и лишних параметров.
-              </p>
-            </div>
-
-            {/* URL Input Card */}
-            <div className="rounded-2xl border border-[#27272a] bg-[#141417] p-4 sm:p-5 space-y-4">
-              <div className="space-y-2">
-                <label
-                  htmlFor="youtube-url-input"
-                  className="block text-[13px] font-medium text-[#a1a1aa]"
-                >
-                  Ссылка на видео или трек
-                </label>
-
-                <div className="flex items-stretch gap-2">
-                  <div className="relative flex-1 min-w-0">
-                    <input
-                      ref={inputRef}
-                      id="youtube-url-input"
-                      type="url"
-                      inputMode="url"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
-                      value={rawUrl}
-                      onChange={(event) => applyInputText(event.target.value)}
-                      placeholder="https://music.youtube.com/watch?v=..."
-                      aria-invalid={isInvalidNonEmpty}
-                      className={`h-12 w-full rounded-xl border bg-[#09090b] pl-3.5 pr-11 text-[15px] text-white placeholder-[#52525b] transition-colors focus:outline-none ${
-                        isInvalidNonEmpty
-                          ? 'border-red-500/80 focus:border-red-400'
-                          : 'border-[#27272a] focus:border-white'
-                      }`}
-                    />
-                    {rawUrl.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRawUrl('');
-                          setCleanedNotice(null);
-                          setClipboardNotice(null);
-                          inputRef.current?.focus();
-                        }}
-                        aria-label="Очистить поле ссылки"
-                        className="absolute right-0.5 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-[#71717a] transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-white"
-                      >
-                        <X className="h-4 w-4" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => void handlePasteClick()}
-                    className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-[#27272a] bg-[#09090b] px-4 text-sm font-medium text-white transition-colors hover:border-[#3f3f46] hover:bg-[#1c1c21] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap shrink-0"
-                  >
-                    <ClipboardPaste className="h-4 w-4" aria-hidden="true" />
-                    <span>Вставить</span>
-                  </button>
-                </div>
-
-                {isInvalidNonEmpty && (
-                  <p role="alert" className="text-xs text-red-400">
-                    Поддерживаются только ссылки youtube.com, youtu.be и music.youtube.com
-                  </p>
-                )}
-
-                {!isInvalidNonEmpty && cleanedNotice && (
-                  <p className="text-xs text-[#a1a1aa]">{cleanedNotice}</p>
-                )}
-
-                {clipboardNotice && (
-                  <p role="status" className="text-xs text-[#a1a1aa]">
-                    {clipboardNotice}
-                  </p>
-                )}
-              </div>
-
-              {/* Live Track Preview */}
-              {parsedUrl && (
-                <TrackPreviewCard
-                  parsedUrl={parsedUrl}
-                  metadata={metadata}
-                  isLoading={isLoadingMetadata}
-                  error={metadataError}
-                />
-              )}
-
-              {/* WAV Quality Selector */}
-              <QualitySelector
-                selectedId={qualityId}
-                onChange={setQualityId}
-              />
-
-              {/* Primary Action Zone */}
-              {hasBackendConfigured ? (
-                <div className="space-y-2.5 pt-1">
-                  <button
-                    type="button"
-                    disabled={!parsedUrl || isCurrentlyDownloadingCurrentUrl}
-                    onClick={handleDownloadClick}
-                    className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-white px-5 text-[15px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-[#27272a] disabled:text-[#71717a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-                  >
-                    {isCurrentlyDownloadingCurrentUrl ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        <span>Скачивание и конвертация…</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="h-4 w-4" aria-hidden="true" />
-                        <span>Скачать WAV</span>
-                      </>
-                    )}
-                  </button>
-
-                  <div className="flex items-center justify-between gap-2 text-xs text-[#71717a]">
-                    <span className="truncate font-mono">Сервер: {apiUrl}</span>
-                    <button
-                      type="button"
-                      onClick={() => setIsSettingsOpen(true)}
-                      className="shrink-0 text-[#a1a1aa] underline-offset-4 hover:text-white hover:underline"
-                    >
-                      Изменить
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3 pt-1">
-                  <button
-                    type="button"
-                    disabled={!parsedUrl}
-                    onClick={() => void handleCopyCommandClick()}
-                    className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-white px-5 text-[15px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-[#27272a] disabled:text-[#71717a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-                  >
-                    {copiedCommand ? (
-                      <>
-                        <Check className="h-4 w-4" aria-hidden="true" />
-                        <span>Команда скопирована</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-4 w-4" aria-hidden="true" />
-                        <span>Скопировать команду yt-dlp</span>
-                      </>
-                    )}
-                  </button>
-
-                  {ytDlpCommand && (
-                    <pre className="rounded-xl border border-[#27272a] bg-[#09090b] px-3.5 py-2.5 font-mono text-xs leading-relaxed text-[#d4d4d8] whitespace-pre-wrap break-all select-all">
-                      <code>{ytDlpCommand}</code>
-                    </pre>
-                  )}
-
-                  <div className="flex items-center justify-between gap-3 border-t border-[#27272a] pt-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Server className="h-4 w-4 shrink-0 text-[#71717a]" aria-hidden="true" />
-                      <p className="text-xs leading-snug text-[#a1a1aa]">
-                        Для прямого скачивания .wav укажите Backend API URL в настройках.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setIsSettingsOpen(true)}
-                      className="inline-flex min-h-[44px] items-center rounded-xl border border-[#27272a] bg-[#09090b] px-3.5 text-xs font-medium text-white transition-colors hover:border-[#3f3f46] hover:bg-[#1c1c21] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-                    >
-                      Настроить
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* Queue & History Column */}
-          <aside className="lg:col-span-5">
-            <QueueHistoryList
-              items={history}
-              hasBackendConfigured={hasBackendConfigured}
-              onClearFinished={handleClearFinished}
-              onRemoveItem={handleRemoveItem}
-              onCancelDownload={handleCancelDownload}
-              onRetryItem={handleRetryItem}
-              onSelectUrl={handleSelectHistoryUrl}
-            />
-          </aside>
+            {serverOnline === 'online'
+              ? 'Сервер онлайн'
+              : serverOnline === 'offline'
+                ? 'Сервер недоступен'
+                : 'Проверка...'}
+          </span>
         </div>
-      </main>
 
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        apiUrl={apiUrl}
-        onClose={() => setIsSettingsOpen(false)}
-        onSaveApiUrl={handleSaveApiUrl}
-        isInstalled={isInstalled}
-        canInstallPWA={isInstallable}
-        isIOS={isIOS}
-        onInstallPWA={() => void install()}
-        onShowIOSGuide={() => setIsIOSGuideOpen(true)}
-      />
+        <div className="rounded-2xl bg-[#141821] border border-white/10 p-4 space-y-3">
+          <label className="block text-xs text-slate-400">
+            Ссылка на YouTube или YouTube Music
+          </label>
+          <div className="flex gap-2">
+            <input
+              type="url"
+              value={urlInput}
+              onChange={(e) => handleUrlChange(e.target.value)}
+              placeholder="https://youtu.be/... или youtube.com/watch?v=..."
+              className="flex-1 min-w-0 rounded-xl bg-[#1b2130] border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={() => void handlePaste()}
+              className="rounded-xl bg-[#1b2130] hover:bg-[#242c40] px-3.5 py-2.5 text-sm font-semibold text-white shrink-0"
+            >
+              Вставить
+            </button>
+          </div>
+          {siRemoved && (
+            <p className="text-xs text-slate-400">Ссылка очищена (параметр si удалён)</p>
+          )}
 
-      <IOSInstallModal
-        isOpen={isIOSGuideOpen}
-        onClose={() => setIsIOSGuideOpen(false)}
-      />
+          <div className="pt-1">
+            <span className="block text-xs text-slate-400 mb-2">Качество WAV</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setBitDepth(16);
+                  setSampleRate(44100);
+                }}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  bitDepth === 16 && sampleRate === 44100
+                    ? 'border-blue-500 bg-blue-500/15'
+                    : 'border-white/10 bg-[#1b2130]'
+                }`}
+              >
+                <div className="text-sm font-semibold">16-bit / 44.1 kHz</div>
+                <div className="text-xs text-slate-400">Стандарт CD</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBitDepth(24);
+                  setSampleRate(48000);
+                }}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  bitDepth === 24 && sampleRate === 48000
+                    ? 'border-blue-500 bg-blue-500/15'
+                    : 'border-white/10 bg-[#1b2130]'
+                }`}
+              >
+                <div className="text-sm font-semibold">24-bit / 48 kHz</div>
+                <div className="text-xs text-slate-400">Студийный PCM</div>
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void handleDownload()}
+            className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 py-3.5 text-base font-semibold text-white transition"
+          >
+            {loading ? 'Обработка...' : 'Скачать WAV'}
+          </button>
+
+          {statusText && (
+            <p
+              className={`text-xs break-words ${
+                statusType === 'ok'
+                  ? 'text-emerald-400'
+                  : statusType === 'err'
+                    ? 'text-rose-400'
+                    : 'text-slate-300'
+              }`}
+            >
+              {statusText}
+            </p>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-[#141821] border border-white/10 p-4 space-y-2">
+          <label className="block text-xs text-slate-400">URL бэкенда</label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={apiUrl}
+              onChange={(e) => setApiUrl(e.target.value)}
+              className="flex-1 min-w-0 rounded-xl bg-[#1b2130] border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={handleSaveApi}
+              className="rounded-xl bg-[#1b2130] hover:bg-[#242c40] px-3.5 py-2 text-sm font-semibold text-white shrink-0"
+            >
+              Сохранить
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-[#141821] border border-white/10 p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-slate-400">История</span>
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={clearHistory}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                Очистить
+              </button>
+            )}
+          </div>
+          {history.length === 0 ? (
+            <p className="text-xs text-slate-500">Пока пусто</p>
+          ) : (
+            <div className="divide-y divide-white/10">
+              {history.map((item) => (
+                <div key={item.id} className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div
+                      className={`text-xs truncate ${
+                        item.ok ? 'text-slate-100' : 'text-rose-400'
+                      }`}
+                    >
+                      {item.title}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {item.bitDepth}-bit / {item.sampleRate} Hz
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-500 shrink-0">{item.time}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
