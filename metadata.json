@@ -1,0 +1,6 @@
+{
+  "name": "WavePull",
+  "description": "Минималистичное мобильное PWA для скачивания аудио с YouTube и YouTube Music в формате WAV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
